@@ -1,0 +1,142 @@
+name: Build MI MIX (website APK + Google Play bundle)
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write                    # lets the build publish a Release page with the download files
+    defaults:
+      run:
+        working-directory: MIStudio      # the app project lives in the MIStudio folder of the repository
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.13 }
+
+      - name: Install Android SDK 36 and accept licences
+        run: |
+          SDKM=$(ls $ANDROID_HOME/cmdline-tools/*/bin/sdkmanager | head -1)
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-36" "build-tools;36.0.0" || true
+
+      - name: Prepare signing key (from GitHub secrets)
+        env:
+          KS_B64: ${{ secrets.MIMIX_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/mimix.jks"
+            echo "MIMIX_KEYSTORE_FILE=$RUNNER_TEMP/mimix.jks" >> "$GITHUB_ENV"
+            echo "SIGNED=yes" >> "$GITHUB_ENV"
+          else
+            echo "SIGNED=no" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build release APK and AAB
+        env:
+          MIMIX_KEYSTORE_PASSWORD: ${{ secrets.MIMIX_KEYSTORE_PASSWORD }}
+          MIMIX_KEY_ALIAS: ${{ secrets.MIMIX_KEY_ALIAS }}
+          MIMIX_KEY_PASSWORD: ${{ secrets.MIMIX_KEY_PASSWORD }}
+        run: |
+          if [ "$SIGNED" = "yes" ]; then
+            gradle assembleBusinessRelease assemblePersonalRelease bundleBusinessRelease --stacktrace 2>&1 | tee build.log
+          else
+            echo "::warning::No signing key found. Building a DEBUG apk only. It cannot go to Google Play."
+            gradle assembleBusinessDebug assemblePersonalDebug --stacktrace 2>&1 | tee build.log
+          fi
+
+      - name: Check 16 KB page size (Google Play rule)
+        continue-on-error: true
+        run: |
+          APK=$(ls app/build/outputs/apk/business/release/*.apk 2>/dev/null | head -1)
+          [ -z "$APK" ] && APK=$(ls app/build/outputs/apk/business/debug/*.apk | head -1)
+          AAB=$(ls app/build/outputs/bundle/businessRelease/*.aab 2>/dev/null | head -1)
+          cat > "$RUNNER_TEMP/check16kb.sh" <<'SCRIPT_EOF'
+          #!/usr/bin/env bash
+          # Checks that every 64-bit native library inside an APK or AAB is aligned for 16 KB memory pages
+          # (Google Play requirement), and that the APK itself is zip-aligned for 16 KB.
+          # Usage: check-16kb.sh path/to/file.apk|aab   Exit code 0 = ready, 1 = not ready.
+          set -u
+          FILE="$1"
+          WORK="$(mktemp -d)"
+          unzip -q -o "$FILE" '*lib/arm64-v8a/*.so' '*lib/x86_64/*.so' -d "$WORK" 2>/dev/null || true
+          BAD=0; COUNT=0
+          printf '%-62s %-10s %s\n' "LIBRARY" "ALIGNMENT" "RESULT"
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            COUNT=$((COUNT+1))
+            MIN=""
+            for a in $(readelf -lW "$f" | awk '/LOAD/ {print $NF}'); do
+              v=$((a))
+              if [ -z "$MIN" ] || [ "$v" -lt "$MIN" ]; then MIN=$v; fi
+            done
+            name="${f#$WORK/}"
+            if [ -n "$MIN" ] && [ "$MIN" -ge 16384 ]; then
+              printf '%-62s %-10s %s\n' "$name" "$MIN" "ok"
+            else
+              printf '%-62s %-10s %s\n' "$name" "${MIN:-?}" "NOT READY (needs 16384 or more)"
+              BAD=1
+            fi
+          done < <(find "$WORK" -name '*.so' | sort)
+          echo "Libraries checked: $COUNT"
+          if [ "$COUNT" -eq 0 ]; then echo "No 64-bit native libraries found to check."; fi
+          # Zip alignment (APK only)
+          case "$FILE" in
+            *.apk)
+              ZA="$(ls "${ANDROID_HOME:-/nonexistent}"/build-tools/*/zipalign 2>/dev/null | sort -V | tail -1)"
+              if [ -n "$ZA" ]; then
+                if "$ZA" -c -P 16 -v 4 "$FILE" > "$WORK/za.txt" 2>&1; then echo "APK zip alignment (16 KB): ok"
+                else echo "APK zip alignment (16 KB): NOT READY"; tail -5 "$WORK/za.txt"; BAD=1; fi
+              else echo "zipalign not found, zip alignment not checked"; fi ;;
+          esac
+          rm -rf "$WORK"
+          exit $BAD
+          SCRIPT_EOF
+          RESULT=PASSED
+          {
+            echo "### 16 KB page size check"
+            echo '```'
+            bash "$RUNNER_TEMP/check16kb.sh" "$APK" || RESULT=FAILED
+            if [ -n "$AAB" ]; then echo; echo "App bundle (.aab):"; bash "$RUNNER_TEMP/check16kb.sh" "$AAB" || RESULT=FAILED; fi
+            echo '```'
+            if [ "$RESULT" = "PASSED" ]; then echo "**Result: PASSED.** Every native library is ready for 16 KB devices."
+            else echo "**Result: FAILED.** The files marked NOT READY above are the libraries to update."; fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$RESULT" = "PASSED" ]
+
+      - name: Show which key signed the APK
+        if: env.SIGNED == 'yes'
+        continue-on-error: true
+        run: |
+          APKSIGNER=$(ls $ANDROID_HOME/build-tools/*/apksigner | tail -1)
+          "$APKSIGNER" verify --print-certs app/build/outputs/apk/business/release/*.apk | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Name the files
+        if: always()
+        run: |
+          mkdir -p out
+          cp build.log out/build-log.txt || true
+          if [ "$SIGNED" = "yes" ]; then
+            cp app/build/outputs/apk/business/release/*.apk out/MI-MIX.apk || true
+            cp app/build/outputs/bundle/businessRelease/*.aab out/MI-MIX.aab || true
+            cp app/build/outputs/apk/personal/release/*.apk out/MI-MIX-PERSONAL-private.apk || true
+          else
+            cp app/build/outputs/apk/business/debug/*.apk out/MI-MIX-DEBUG-not-for-play.apk || true
+            cp app/build/outputs/apk/personal/debug/*.apk out/MI-MIX-PERSONAL-DEBUG.apk || true
+          fi
+
+      # A normal download page: repository home -> Releases (right side) -> newest -> Assets.
+      # The private personal edition is NOT published here.
+      - name: Publish downloads on the Releases page
+        if: always()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: MI MIX build ${{ github.run_number }}
+          prerelease: true
+          files: |
+            MIStudio/out/MI-MIX.apk
+            MIStudio/out/MI-MIX.aab
+            MIStudio/out/MI-MIX-DEBUG-not-for-play.apk
+            MIStudio/out/build-log.txt
