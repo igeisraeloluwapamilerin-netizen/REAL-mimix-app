@@ -128,6 +128,11 @@ jobs:
 
       # A normal download page: repository home -> Releases (right side) -> newest -> Assets.
       # The private personal edition is NOT published here.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        continue-on-error: true
+        with: { name: MI-MIX-app, path: MIStudio/out/MI-MIX.apk, retention-days: 1, if-no-files-found: warn }
+
       - name: Publish downloads on the Releases page
         if: always()
         uses: softprops/action-gh-release@v2
